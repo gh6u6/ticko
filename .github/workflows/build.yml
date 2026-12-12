@@ -1,0 +1,269 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Install Pillow
+        run: pip install pillow
+
+      - name: Generate project
+        run: |
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "ticko"
+          include ':app'
+          EOF
+          mkdir -p "$(dirname build.gradle)"
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+          mkdir -p "$(dirname gradle.properties)"
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          EOF
+          mkdir -p "$(dirname app/build.gradle)"
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.ticko.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.ticko.app"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'androidx.core:core-ktx:1.13.1'
+          }
+          EOF
+          mkdir -p "$(dirname app/src/main/AndroidManifest.xml)"
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET"/>
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.Ticko"
+                  android:usesCleartextTraffic="true">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p "$(dirname app/src/main/java/com/ticko/app/MainActivity.kt)"
+          cat > app/src/main/java/com/ticko/app/MainActivity.kt <<'EOF'
+          package com.ticko.app
+
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.webkit.WebChromeClient
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import androidx.activity.OnBackPressedCallback
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.view.WindowCompat
+          import androidx.core.graphics.ColorUtils
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var web: WebView
+              private val url = "https://bot-1796428427-2485-uuuqqyg.bothost.tech/"
+
+              // JS: берём theme-color или цвет фона страницы
+              private val colorJs = """
+                  (function() {
+                      var m = document.querySelector('meta[name="theme-color"]');
+                      if (m && m.content) return m.content;
+                      var c = getComputedStyle(document.body).backgroundColor;
+                      if (!c || c === 'rgba(0, 0, 0, 0)' || c === 'transparent') {
+                          c = getComputedStyle(document.documentElement).backgroundColor;
+                      }
+                      return c;
+                  })();
+              """.trimIndent()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  web = WebView(this)
+                  web.setBackgroundColor(Color.BLACK)
+                  setContentView(web)
+                  applyBars(Color.BLACK)
+
+                  web.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      databaseEnabled = true
+                      mediaPlaybackRequiresUserGesture = false
+                  }
+                  web.webChromeClient = WebChromeClient()
+                  web.webViewClient = object : WebViewClient() {
+                      override fun onPageFinished(view: WebView, u: String?) {
+                          view.evaluateJavascript(colorJs) { raw ->
+                              parseColor(raw)?.let { applyBars(it) }
+                          }
+                      }
+                  }
+
+                  if (savedInstanceState == null) web.loadUrl(url) else web.restoreState(savedInstanceState)
+
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          if (web.canGoBack()) web.goBack() else finish()
+                      }
+                  })
+              }
+
+              private fun parseColor(raw: String?): Int? {
+                  val s = raw?.trim('"', ' ') ?: return null
+                  return try {
+                      if (s.startsWith("#")) Color.parseColor(s)
+                      else {
+                          val n = Regex("[\\d.]+").findAll(s).map { it.value.toFloat() }.toList()
+                          if (n.size >= 3) {
+                              if (n.size >= 4 && n[3] == 0f) null
+                              else Color.rgb(n[0].toInt(), n[1].toInt(), n[2].toInt())
+                          } else null
+                      }
+                  } catch (e: Exception) { null }
+              }
+
+              private fun applyBars(color: Int) {
+                  window.statusBarColor = color
+                  window.navigationBarColor = color
+                  val light = ColorUtils.calculateLuminance(color) > 0.5
+                  val c = WindowCompat.getInsetsController(window, window.decorView)
+                  c.isAppearanceLightStatusBars = light
+                  c.isAppearanceLightNavigationBars = light
+              }
+
+              override fun onSaveInstanceState(outState: Bundle) {
+                  super.onSaveInstanceState(outState)
+                  web.saveState(outState)
+              }
+          }
+          EOF
+          mkdir -p "$(dirname app/src/main/res/values/colors.xml)"
+          cat > app/src/main/res/values/colors.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_background">#000000</color>
+              <color name="black">#000000</color>
+          </resources>
+          EOF
+          mkdir -p "$(dirname app/src/main/res/values/strings.xml)"
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">ticko</string>
+          </resources>
+          EOF
+          mkdir -p "$(dirname app/src/main/res/values/themes.xml)"
+          cat > app/src/main/res/values/themes.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.Ticko" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="android:statusBarColor">@color/black</item>
+                  <item name="android:navigationBarColor">@color/black</item>
+                  <item name="android:windowBackground">@color/black</item>
+              </style>
+          </resources>
+          EOF
+          mkdir -p "$(dirname app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml)"
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_background"/>
+              <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+          </adaptive-icon>
+          EOF
+          mkdir -p "$(dirname app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml)"
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_background"/>
+              <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+          </adaptive-icon>
+          EOF
+          ICON=$(ls *.png | head -1)
+          echo "Icon: $ICON"
+          python3 - "$ICON" <<'PY'
+          import sys, os
+          from PIL import Image
+          im = Image.open(sys.argv[1]).convert('RGBA')
+          for n, s, f in [('mdpi',48,108),('hdpi',72,162),('xhdpi',96,216),('xxhdpi',144,324),('xxxhdpi',192,432)]:
+              d = f'app/src/main/res/mipmap-{n}'
+              os.makedirs(d, exist_ok=True)
+              r = im.resize((s, s), Image.LANCZOS)
+              r.save(f'{d}/ic_launcher.png')
+              r.save(f'{d}/ic_launcher_round.png')
+              c = Image.new('RGBA', (f, f), (0, 0, 0, 0))
+              k = int(f * 0.70)
+              fr = im.resize((k, k), Image.LANCZOS)
+              c.paste(fr, ((f - k) // 2, (f - k) // 2), fr)
+              c.save(f'{d}/ic_launcher_foreground.png')
+          PY
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ticko-apk
+          path: app/build/outputs/apk/debug/app-debug.apk

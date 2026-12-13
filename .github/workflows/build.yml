@@ -86,6 +86,7 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
               <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
 
               <application
                   android:allowBackup="true"
@@ -112,20 +113,50 @@ jobs:
           cat > app/src/main/java/com/ticko/app/MainActivity.kt <<'EOF'
           package com.ticko.app
 
+          import android.content.Context
           import android.graphics.Color
+          import android.net.ConnectivityManager
+          import android.net.Network
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
           import android.webkit.WebChromeClient
+          import android.webkit.WebResourceError
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebResourceResponse
           import android.webkit.WebView
           import android.webkit.WebViewClient
+          import android.widget.FrameLayout
+          import android.widget.TextView
           import androidx.activity.OnBackPressedCallback
           import androidx.appcompat.app.AppCompatActivity
-          import androidx.core.view.WindowCompat
           import androidx.core.graphics.ColorUtils
+          import androidx.core.view.WindowCompat
 
           class MainActivity : AppCompatActivity() {
 
               private lateinit var web: WebView
-              private val url = "https://bot-1796428427-2485-uuuqqyg.bothost.tech/"
+              private lateinit var errorView: TextView
+              private val startUrl = "https://bot-1796428427-2485-uuuqqyg.bothost.tech/"
+              private val handler = Handler(Looper.getMainLooper())
+
+              private var lastUrl = startUrl
+              private var loadFailed = false
+              private var errorShown = false
+              private var netCallback: ConnectivityManager.NetworkCallback? = null
+
+              private val timeoutRunnable = Runnable { showError() }
+              private val retryRunnable = object : Runnable {
+                  override fun run() {
+                      if (errorShown) {
+                          reloadPage()
+                          handler.postDelayed(this, 15000)
+                      }
+                  }
+              }
 
               // JS: берём theme-color или цвет фона страницы
               private val colorJs = """
@@ -142,9 +173,28 @@ jobs:
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+
                   web = WebView(this)
                   web.setBackgroundColor(Color.BLACK)
-                  setContentView(web)
+
+                  errorView = TextView(this).apply {
+                      text = "что-то не так"
+                      textSize = 18f
+                      setTextColor(Color.parseColor("#8A8A8A"))
+                      gravity = Gravity.CENTER
+                      setBackgroundColor(Color.BLACK)
+                      isClickable = true
+                      visibility = View.GONE
+                  }
+
+                  val root = FrameLayout(this)
+                  val lp = ViewGroup.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.MATCH_PARENT
+                  )
+                  root.addView(web, lp)
+                  root.addView(errorView, lp)
+                  setContentView(root)
                   applyBars(Color.BLACK)
 
                   web.settings.apply {
@@ -155,20 +205,88 @@ jobs:
                   }
                   web.webChromeClient = WebChromeClient()
                   web.webViewClient = object : WebViewClient() {
+
+                      override fun onPageStarted(view: WebView, u: String?, favicon: android.graphics.Bitmap?) {
+                          loadFailed = false
+                          if (u != null && u.startsWith("http")) lastUrl = u
+                          handler.removeCallbacks(timeoutRunnable)
+                          handler.postDelayed(timeoutRunnable, 20000)
+                      }
+
+                      override fun onReceivedError(
+                          view: WebView, request: WebResourceRequest, error: WebResourceError
+                      ) {
+                          if (request.isForMainFrame) {
+                              loadFailed = true
+                              handler.removeCallbacks(timeoutRunnable)
+                              showError()
+                          }
+                      }
+
+                      override fun onReceivedHttpError(
+                          view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse
+                      ) {
+                          if (request.isForMainFrame && errorResponse.statusCode >= 500) {
+                              loadFailed = true
+                              handler.removeCallbacks(timeoutRunnable)
+                              showError()
+                          }
+                      }
+
                       override fun onPageFinished(view: WebView, u: String?) {
-                          view.evaluateJavascript(colorJs) { raw ->
-                              parseColor(raw)?.let { applyBars(it) }
+                          handler.removeCallbacks(timeoutRunnable)
+                          if (!loadFailed) {
+                              hideError()
+                              view.evaluateJavascript(colorJs) { raw ->
+                                  parseColor(raw)?.let { applyBars(it) }
+                              }
                           }
                       }
                   }
 
-                  if (savedInstanceState == null) web.loadUrl(url) else web.restoreState(savedInstanceState)
+                  if (savedInstanceState == null || web.restoreState(savedInstanceState) == null) {
+                      web.loadUrl(startUrl)
+                  }
 
                   onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
                       override fun handleOnBackPressed() {
                           if (web.canGoBack()) web.goBack() else finish()
                       }
                   })
+
+                  registerNetworkWatcher()
+              }
+
+              private fun registerNetworkWatcher() {
+                  try {
+                      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                      val cb = object : ConnectivityManager.NetworkCallback() {
+                          override fun onAvailable(network: Network) {
+                              // Появился интернет: если висит ошибка, сразу обновляем
+                              handler.post { if (errorShown) reloadPage() }
+                          }
+                      }
+                      cm.registerDefaultNetworkCallback(cb)
+                      netCallback = cb
+                  } catch (e: Exception) {
+                  }
+              }
+
+              private fun reloadPage() {
+                  web.loadUrl(lastUrl)
+              }
+
+              private fun showError() {
+                  errorShown = true
+                  errorView.visibility = View.VISIBLE
+                  handler.removeCallbacks(retryRunnable)
+                  handler.postDelayed(retryRunnable, 15000)
+              }
+
+              private fun hideError() {
+                  errorShown = false
+                  errorView.visibility = View.GONE
+                  handler.removeCallbacks(retryRunnable)
               }
 
               private fun parseColor(raw: String?): Int? {
@@ -188,6 +306,7 @@ jobs:
               private fun applyBars(color: Int) {
                   window.statusBarColor = color
                   window.navigationBarColor = color
+                  errorView.setBackgroundColor(color)
                   val light = ColorUtils.calculateLuminance(color) > 0.5
                   val c = WindowCompat.getInsetsController(window, window.decorView)
                   c.isAppearanceLightStatusBars = light
@@ -197,6 +316,19 @@ jobs:
               override fun onSaveInstanceState(outState: Bundle) {
                   super.onSaveInstanceState(outState)
                   web.saveState(outState)
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacksAndMessages(null)
+                  try {
+                      val cb = netCallback
+                      if (cb != null) {
+                          (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
+                              .unregisterNetworkCallback(cb)
+                      }
+                  } catch (e: Exception) {
+                  }
+                  super.onDestroy()
               }
           }
           EOF

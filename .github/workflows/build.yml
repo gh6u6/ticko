@@ -57,6 +57,8 @@ jobs:
               id 'org.jetbrains.kotlin.android'
           }
 
+          def runNumber = (System.getenv("GITHUB_RUN_NUMBER") ?: "1") as Integer
+
           android {
               namespace 'com.ticko.app'
               compileSdk 34
@@ -65,8 +67,16 @@ jobs:
                   applicationId "com.ticko.app"
                   minSdk 24
                   targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode runNumber
+                  versionName "1.0." + runNumber
+              }
+              signingConfigs {
+                  debug {
+                      storeFile file("../ticko.keystore")
+                      storePassword "tickopass"
+                      keyAlias "ticko"
+                      keyPassword "tickopass"
+                  }
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -113,16 +123,29 @@ jobs:
           cat > app/src/main/java/com/ticko/app/MainActivity.kt <<'EOF'
           package com.ticko.app
 
+          import android.app.DownloadManager
+          import android.content.ContentValues
           import android.content.Context
+          import android.content.Intent
+          import android.graphics.Bitmap
           import android.graphics.Color
           import android.net.ConnectivityManager
           import android.net.Network
+          import android.net.Uri
+          import android.os.Build
           import android.os.Bundle
+          import android.os.Environment
           import android.os.Handler
           import android.os.Looper
+          import android.provider.MediaStore
+          import android.util.Base64
           import android.view.Gravity
           import android.view.View
           import android.view.ViewGroup
+          import android.webkit.JavascriptInterface
+          import android.webkit.MimeTypeMap
+          import android.webkit.URLUtil
+          import android.webkit.ValueCallback
           import android.webkit.WebChromeClient
           import android.webkit.WebResourceError
           import android.webkit.WebResourceRequest
@@ -131,22 +154,39 @@ jobs:
           import android.webkit.WebViewClient
           import android.widget.FrameLayout
           import android.widget.TextView
+          import android.widget.Toast
           import androidx.activity.OnBackPressedCallback
+          import androidx.activity.result.contract.ActivityResultContracts
           import androidx.appcompat.app.AppCompatActivity
           import androidx.core.graphics.ColorUtils
           import androidx.core.view.WindowCompat
+          import org.json.JSONObject
+          import java.io.File
+          import java.net.URLDecoder
 
           class MainActivity : AppCompatActivity() {
 
               private lateinit var web: WebView
               private lateinit var errorView: TextView
               private val startUrl = "https://bot-1796428427-2485-uuuqqyg.bothost.tech/"
+              private val siteHost: String? = Uri.parse(startUrl).host
               private val handler = Handler(Looper.getMainLooper())
 
               private var lastUrl = startUrl
               private var loadFailed = false
               private var errorShown = false
               private var netCallback: ConnectivityManager.NetworkCallback? = null
+              private var fileCallback: ValueCallback<Array<Uri>>? = null
+
+              private val fileLauncher = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) { result ->
+                  val cb = fileCallback
+                  fileCallback = null
+                  cb?.onReceiveValue(
+                      WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+                  )
+              }
 
               private val timeoutRunnable = Runnable { showError() }
               private val retryRunnable = object : Runnable {
@@ -170,6 +210,26 @@ jobs:
                       return c;
                   })();
               """.trimIndent()
+
+              // JS: запоминаем имя файла из <a download="...">, чтобы сохранить файл с правильным именем
+              private val downloadHookJs = """
+                  (function() {
+                      if (window.__dlHook) return;
+                      window.__dlHook = 1;
+                      document.addEventListener('click', function(e) {
+                          var a = e.target && e.target.closest ? e.target.closest('a[download]') : null;
+                          if (a) { window.__lastDl = a.getAttribute('download') || ''; }
+                      }, true);
+                  })();
+              """.trimIndent()
+
+              // Мост для сохранения файлов, которые сайт создаёт сам (blob / data)
+              inner class Bridge {
+                  @JavascriptInterface
+                  fun saveBase64(dataUrl: String, mime: String, name: String) {
+                      saveDataUrl(dataUrl, mime, name)
+                  }
+              }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -203,10 +263,55 @@ jobs:
                       databaseEnabled = true
                       mediaPlaybackRequiresUserGesture = false
                   }
-                  web.webChromeClient = WebChromeClient()
+                  web.addJavascriptInterface(Bridge(), "AndroidBridge")
+
+                  // Загрузка файлов и фото (кнопки "выбрать файл" на сайте)
+                  web.webChromeClient = object : WebChromeClient() {
+                      override fun onShowFileChooser(
+                          webView: WebView?,
+                          filePathCallback: ValueCallback<Array<Uri>>?,
+                          fileChooserParams: WebChromeClient.FileChooserParams?
+                      ): Boolean {
+                          if (filePathCallback == null || fileChooserParams == null) return false
+                          fileCallback?.onReceiveValue(null)
+                          fileCallback = filePathCallback
+                          return try {
+                              fileLauncher.launch(fileChooserParams.createIntent())
+                              true
+                          } catch (e: Exception) {
+                              fileCallback = null
+                              filePathCallback.onReceiveValue(null)
+                              false
+                          }
+                      }
+                  }
+
+                  // Скачивание файлов
+                  web.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                      handleDownload(url, userAgent, contentDisposition, mimeType)
+                  }
+
                   web.webViewClient = object : WebViewClient() {
 
-                      override fun onPageStarted(view: WebView, u: String?, favicon: android.graphics.Bitmap?) {
+                      // Внешние ссылки открываем в браузере / нужном приложении
+                      override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                          if (!request.isForMainFrame) return false
+                          val uri = request.url
+                          val scheme = uri.scheme ?: return false
+                          if (scheme == "http" || scheme == "https") {
+                              val host = uri.host ?: return false
+                              if (host == siteHost) return false
+                          } else if (scheme in listOf("blob", "data", "about", "javascript", "file")) {
+                              return false
+                          }
+                          try {
+                              startActivity(Intent(Intent.ACTION_VIEW, uri))
+                          } catch (e: Exception) {
+                          }
+                          return true
+                      }
+
+                      override fun onPageStarted(view: WebView, u: String?, favicon: Bitmap?) {
                           loadFailed = false
                           if (u != null && u.startsWith("http")) lastUrl = u
                           handler.removeCallbacks(timeoutRunnable)
@@ -237,6 +342,7 @@ jobs:
                           handler.removeCallbacks(timeoutRunnable)
                           if (!loadFailed) {
                               hideError()
+                              view.evaluateJavascript(downloadHookJs, null)
                               view.evaluateJavascript(colorJs) { raw ->
                                   parseColor(raw)?.let { applyBars(it) }
                               }
@@ -256,6 +362,100 @@ jobs:
 
                   registerNetworkWatcher()
               }
+
+              // ---------- Скачивание ----------
+
+              private fun handleDownload(url: String, userAgent: String?, contentDisposition: String?, mime: String?) {
+                  when {
+                      url.startsWith("blob:") -> {
+                          val js = "(function(){var n=window.__lastDl||'';fetch(" + JSONObject.quote(url) +
+                              ").then(function(r){return r.blob();}).then(function(b){" +
+                              "var fr=new FileReader();" +
+                              "fr.onloadend=function(){AndroidBridge.saveBase64(fr.result,b.type||'',n);};" +
+                              "fr.readAsDataURL(b);});})();"
+                          web.evaluateJavascript(js, null)
+                      }
+                      url.startsWith("data:") -> {
+                          Thread { saveDataUrl(url, mime ?: "", "") }.start()
+                      }
+                      else -> {
+                          try {
+                              val name = URLUtil.guessFileName(url, contentDisposition, mime)
+                              val req = DownloadManager.Request(Uri.parse(url))
+                              if (!mime.isNullOrBlank()) req.setMimeType(mime)
+                              val cookie = android.webkit.CookieManager.getInstance().getCookie(url)
+                              if (!cookie.isNullOrBlank()) req.addRequestHeader("Cookie", cookie)
+                              if (!userAgent.isNullOrBlank()) req.addRequestHeader("User-Agent", userAgent)
+                              req.setTitle(name)
+                              req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                              if (Build.VERSION.SDK_INT >= 29) {
+                                  req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+                              } else {
+                                  req.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, name)
+                              }
+                              val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                              dm.enqueue(req)
+                              toast("Скачивание: " + name)
+                          } catch (e: Exception) {
+                              toast("Не удалось скачать файл")
+                          }
+                      }
+                  }
+              }
+
+              private fun makeName(name: String, mime: String): String {
+                  if (name.isNotBlank()) return name.replace("/", "_")
+                  val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
+                  return "ticko-" + (System.currentTimeMillis() / 1000) + "." + ext
+              }
+
+              private fun saveDataUrl(dataUrl: String, mimeHint: String, name: String) {
+                  try {
+                      val comma = dataUrl.indexOf(',')
+                      val meta = dataUrl.substring(5, comma)
+                      val payload = dataUrl.substring(comma + 1)
+                      val isB64 = meta.endsWith(";base64")
+                      var mime = meta.removeSuffix(";base64").substringBefore(';')
+                      if (mime.isBlank()) mime = mimeHint
+                      val bytes = if (isB64) Base64.decode(payload, Base64.DEFAULT)
+                      else URLDecoder.decode(payload, "UTF-8").toByteArray()
+                      saveBytes(bytes, mime, makeName(name, mime))
+                  } catch (e: Exception) {
+                      toast("Не удалось сохранить файл")
+                  }
+              }
+
+              private fun saveBytes(bytes: ByteArray, mime: String, name: String) {
+                  val m = if (mime.isBlank()) "application/octet-stream" else mime
+                  try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          val values = ContentValues().apply {
+                              put(MediaStore.Downloads.DISPLAY_NAME, name)
+                              put(MediaStore.Downloads.MIME_TYPE, m)
+                              put(MediaStore.Downloads.IS_PENDING, 1)
+                          }
+                          val resolver = contentResolver
+                          val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                              ?: throw Exception("no uri")
+                          resolver.openOutputStream(uri)!!.use { it.write(bytes) }
+                          values.clear()
+                          values.put(MediaStore.Downloads.IS_PENDING, 0)
+                          resolver.update(uri, values, null, null)
+                      } else {
+                          val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                          File(dir, name).writeBytes(bytes)
+                      }
+                      toast("Сохранено в Загрузки: " + name)
+                  } catch (e: Exception) {
+                      toast("Не удалось сохранить файл")
+                  }
+              }
+
+              private fun toast(message: String) {
+                  runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
+              }
+
+              // ---------- Сеть и ошибки ----------
 
               private fun registerNetworkWatcher() {
                   try {
@@ -392,6 +592,13 @@ jobs:
               c.paste(fr, ((f - k) // 2, (f - k) // 2), fr)
               c.save(f'{d}/ic_launcher_foreground.png')
           PY
+
+      - name: Restore signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then echo "Secret KEYSTORE_BASE64 not found"; exit 1; fi
+          echo "$KEYSTORE_BASE64" | base64 -d > ticko.keystore
 
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon

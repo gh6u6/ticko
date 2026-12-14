@@ -521,7 +521,7 @@ jobs:
               private fun applyTopInset() {
                   val js = "(function(){var s=document.getElementById('__sat');" +
                       "if(!s){s=document.createElement('style');s.id='__sat';document.head.appendChild(s);}" +
-                      "s.textContent='body{padding-top:" + topCss + "px !important;box-sizing:border-box}';})();"
+                      "s.textContent='body{padding-top:" + (topCss + 14) + "px !important;box-sizing:border-box}';})();"
                   web.evaluateJavascript(js, null)
               }
 

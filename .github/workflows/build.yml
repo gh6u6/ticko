@@ -159,7 +159,9 @@ jobs:
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.appcompat.app.AppCompatActivity
           import androidx.core.graphics.ColorUtils
+          import androidx.core.view.ViewCompat
           import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
           import org.json.JSONObject
           import java.io.File
           import java.net.URLDecoder
@@ -173,6 +175,7 @@ jobs:
               private val handler = Handler(Looper.getMainLooper())
 
               private var lastUrl = startUrl
+              private var topCss = 0
               private var loadFailed = false
               private var errorShown = false
               private var netCallback: ConnectivityManager.NetworkCallback? = null
@@ -255,7 +258,17 @@ jobs:
                   root.addView(web, lp)
                   root.addView(errorView, lp)
                   setContentView(root)
+                  WindowCompat.setDecorFitsSystemWindows(window, false)
+                  window.statusBarColor = Color.TRANSPARENT
                   applyBars(Color.BLACK)
+                  ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+                      val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                      val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+                      v.setPadding(0, 0, 0, maxOf(bars.bottom, ime.bottom))
+                      topCss = (bars.top / resources.displayMetrics.density).toInt()
+                      applyTopInset()
+                      insets
+                  }
 
                   web.settings.apply {
                       javaScriptEnabled = true
@@ -343,6 +356,7 @@ jobs:
                           if (!loadFailed) {
                               hideError()
                               view.evaluateJavascript(downloadHookJs, null)
+                              applyTopInset()
                               view.evaluateJavascript(colorJs) { raw ->
                                   parseColor(raw)?.let { applyBars(it) }
                               }
@@ -503,9 +517,18 @@ jobs:
                   } catch (e: Exception) { null }
               }
 
+              // Отступ сверху под статус-бар: страница рисуется под часами, фон остаётся её собственным
+              private fun applyTopInset() {
+                  val js = "(function(){var s=document.getElementById('__sat');" +
+                      "if(!s){s=document.createElement('style');s.id='__sat';document.head.appendChild(s);}" +
+                      "s.textContent='body{padding-top:" + topCss + "px !important;box-sizing:border-box}';})();"
+                  web.evaluateJavascript(js, null)
+              }
+
               private fun applyBars(color: Int) {
-                  window.statusBarColor = color
+                  window.statusBarColor = Color.TRANSPARENT
                   window.navigationBarColor = color
+                  window.decorView.setBackgroundColor(color)
                   errorView.setBackgroundColor(color)
                   val light = ColorUtils.calculateLuminance(color) > 0.5
                   val c = WindowCompat.getInsetsController(window, window.decorView)

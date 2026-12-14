@@ -175,7 +175,6 @@ jobs:
               private val handler = Handler(Looper.getMainLooper())
 
               private var lastUrl = startUrl
-              private var topCss = 0
               private var loadFailed = false
               private var errorShown = false
               private var netCallback: ConnectivityManager.NetworkCallback? = null
@@ -265,8 +264,6 @@ jobs:
                       val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
                       val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
                       v.setPadding(0, 0, 0, maxOf(bars.bottom, ime.bottom))
-                      topCss = (bars.top / resources.displayMetrics.density).toInt()
-                      applyTopInset()
                       insets
                   }
 
@@ -351,12 +348,16 @@ jobs:
                           }
                       }
 
+                      override fun onPageCommitVisible(view: WebView, u: String?) {
+                          injectCss()
+                      }
+
                       override fun onPageFinished(view: WebView, u: String?) {
                           handler.removeCallbacks(timeoutRunnable)
                           if (!loadFailed) {
                               hideError()
                               view.evaluateJavascript(downloadHookJs, null)
-                              applyTopInset()
+                              injectCss()
                               view.evaluateJavascript(colorJs) { raw ->
                                   parseColor(raw)?.let { applyBars(it) }
                               }
@@ -517,11 +518,19 @@ jobs:
                   } catch (e: Exception) { null }
               }
 
-              // Отступ сверху под статус-бар: страница рисуется под часами, фон остаётся её собственным
-              private fun applyTopInset() {
+              // Сайт сам отступает от статус-бара через env(safe-area-inset-top), но с прозрачной
+              // полосой пропал зазор в 12-24px, который раньше давал чёрный фон. Возвращаем его.
+              private val insetCss =
+                  "main{padding-top:calc(env(safe-area-inset-top,0px) + 24px) !important}" +
+                  ".edtop{padding-top:calc(env(safe-area-inset-top,0px) + 12px) !important}" +
+                  ".skf-top{padding-top:calc(env(safe-area-inset-top,0px) + 12px) !important}" +
+                  ".sfull{padding-top:calc(env(safe-area-inset-top,0px) + 14px) !important}"
+
+              private fun injectCss() {
                   val js = "(function(){var s=document.getElementById('__sat');" +
-                      "if(!s){s=document.createElement('style');s.id='__sat';document.head.appendChild(s);}" +
-                      "s.textContent='body{padding-top:" + (topCss + 14) + "px !important;box-sizing:border-box}';})();"
+                      "if(!s){s=document.createElement('style');s.id='__sat';" +
+                      "(document.head||document.documentElement).appendChild(s);}" +
+                      "s.textContent=" + JSONObject.quote(insetCss) + ";})();"
                   web.evaluateJavascript(js, null)
               }
 
